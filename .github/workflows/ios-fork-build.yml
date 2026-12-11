@@ -1,0 +1,151 @@
+name: Build Custom iOS IPA
+
+on:
+  push:
+    branches:
+      - custom-ios
+  workflow_dispatch:
+
+jobs:
+  ios-release:
+    name: Build iOS Release IPA
+    runs-on: macos-15
+    env:
+      CARGO_INCREMENTAL: '0'
+      AETHERKIRI_ENABLE_RFVP: 'ON'
+      AETHERKIRI_WITH_INTERNAL: 'false'
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      GODOT_RELEASE: 4.7.2-stable
+      GODOT_TEMPLATE_VERSION: 4.7.2.stable
+
+    steps:
+      - name: Check Xcode toolchain
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk macosx --show-sdk-version
+
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Set up .NET for N2System NativeAOT
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Set up Rust for native runtimes
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+          components: llvm-tools
+
+      - name: Set up Java for Flash
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Initialize public runtime packages
+        run: |
+          git submodule update --init --depth 1 packages/AetherONScripterYuri
+          git submodule update --init --recursive --depth 1 packages/psdfile
+          git submodule update --init --depth 1 packages/AetherSiglus
+          git submodule update --init --depth 1 packages/AetherMinori
+          git -c url.https://github.com/.insteadOf=git@github.com: submodule update --init --depth 1 packages/AetherCMVS
+          git submodule update --init --depth 1 packages/AetherEntisGLS packages/AetherUnzip packages/AetherSystemNNN
+          git submodule update --init --depth 1 packages/AetherKrkr
+          git submodule update --init --depth 1 packages/AetherArtemis
+          git submodule update --init --depth 1 packages/AetherMAGES
+          git submodule update --init --recursive --depth 1 packages/AetherN2System
+          git submodule update --init --depth 1 packages/rfvp
+          git submodule update --init --depth 1 packages/ruffle
+          git submodule update --init --recursive --depth 1 packages/AetherSystem4 packages/AetherSystem35 packages/AetherSystem3
+
+      - name: Install Build Systems
+        run: |
+          missing=()
+          for formula in cmake ninja pkgconf autoconf automake autoconf-archive libtool gettext coreutils bison nasm ccache; do
+            if ! brew list --versions "$formula" >/dev/null; then
+              missing+=("$formula")
+            fi
+          done
+          if ((${#missing[@]})); then
+            brew install "${missing[@]}"
+          fi
+          echo "$(brew --prefix gettext)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
+
+      - name: Install Godot export tools
+        run: |
+          set -euo pipefail
+          mkdir -p .godot
+          curl --fail --location --retry 5 --retry-delay 5 --retry-all-errors \
+            -o "${RUNNER_TEMP}/godot-macos.zip" \
+            "https://github.com/godotengine/godot-builds/releases/download/${GODOT_RELEASE}/Godot_v${GODOT_RELEASE}_macos.universal.zip"
+          unzip -tq "${RUNNER_TEMP}/godot-macos.zip"
+          unzip -q "${RUNNER_TEMP}/godot-macos.zip" -d .godot
+          chmod +x ".godot/Godot.app/Contents/MacOS/Godot"
+          rm -f "${RUNNER_TEMP}/godot-macos.zip"
+
+          curl --fail --location --retry 5 --retry-delay 5 --retry-all-errors \
+            -o "${RUNNER_TEMP}/godot-export-templates.tpz" \
+            "https://github.com/godotengine/godot-builds/releases/download/${GODOT_RELEASE}/Godot_v${GODOT_RELEASE}_export_templates.tpz"
+          unzip -tq "${RUNNER_TEMP}/godot-export-templates.tpz"
+          template_dir="${HOME}/Library/Application Support/Godot/export_templates/${GODOT_TEMPLATE_VERSION}"
+          mkdir -p "${template_dir}"
+          unzip -p "${RUNNER_TEMP}/godot-export-templates.tpz" templates/ios.zip > "${template_dir}/ios.zip"
+          unzip -tq "${template_dir}/ios.zip"
+          rm -f "${RUNNER_TEMP}/godot-export-templates.tpz"
+
+          echo "GODOT_BIN=${GITHUB_WORKSPACE}/.godot/Godot.app/Contents/MacOS/Godot" >> "$GITHUB_ENV"
+          echo "GODOT_EXPORT_TEMPLATE=${template_dir}/ios.zip" >> "$GITHUB_ENV"
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ${{ runner.os }}-ios-macos15-ccache-${{ hashFiles('CMakeLists.txt', 'src/**', 'apps/godot_app/**') }}
+          restore-keys: |
+            ${{ runner.os }}-ios-macos15-ccache-
+
+      - name: Setup ccache config
+        run: |
+          ccache --max-size=1G
+          ccache --set-config=compiler_check=content
+          ccache --cleanup
+          ccache -z
+
+      - name: Check out the public vcpkg registry
+        uses: actions/checkout@v4
+        with:
+          repository: microsoft/vcpkg
+          path: .devtools/vcpkg
+          fetch-depth: 0
+
+      - name: Bootstrap vcpkg
+        run: python3 .github/scripts/bootstrap-ci-vcpkg.py .devtools/vcpkg
+
+      - name: Build iOS Release IPA
+        run: |
+          set -euo pipefail
+          chmod +x ./build.sh
+          export CMAKE_C_COMPILER_LAUNCHER=ccache
+          export CMAKE_CXX_COMPILER_LAUNCHER=ccache
+          ./build.sh ios release --jobs=4 --package-ipa 2>&1 | tee "${RUNNER_TEMP}/ios-release-build.log"
+          test -s out/godot/ios/release/Aether-Release-Unsigned.ipa
+          if grep -E "SCRIPT ERROR|Failed to load script|Can't open GDExtension|Can't open dynamic library" "${RUNNER_TEMP}/ios-release-build.log"; then
+            echo "Godot iOS release export logged script or GDExtension load errors." >&2
+            exit 1
+          fi
+
+      - name: Upload iOS Release IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Aether-Release-Unsigned-IPA
+          path: out/godot/ios/release/Aether-Release-Unsigned.ipa
+          retention-days: 14

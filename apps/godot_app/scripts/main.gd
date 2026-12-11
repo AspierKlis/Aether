@@ -4102,6 +4102,8 @@ func _build_ui() -> void:
         _on_game_virtual_controls_requested
     )
     game_virtual_controls.modifier_requested.connect(_open_xsystem_modifier)
+    game_virtual_controls.set_exit_game_label(_t("dialog.exit_game_title"))
+    game_virtual_controls.exit_game_requested.connect(_confirm_exit_game_for_go_back)
     game_virtual_controls.input_mode_changed.connect(
         _on_game_virtual_input_mode_changed
     )
@@ -12076,6 +12078,9 @@ func _refresh_games(inspect_imports: bool = false) -> void:
     var library_changed := known_games != loaded_games
     if _library_uses_refresh_action():
         known_games = _scan_ios_games_dir(known_games, "user://Games", inspect_imports)
+        _backfill_game_metadata(known_games)
+        _backfill_default_game_covers(known_games)
+        _sync_cover_index(known_games)
         _save_game_list(known_games)
     else:
         if _backfill_game_metadata(known_games):
@@ -13105,6 +13110,11 @@ func _on_vndb_cover_resolved(game_path: String, cover_path: String, vndb_id: Str
         _update_game(game_path, values)
         break
     CoverIndex.save_index(index)
+    var astryx := _astryx_shell_controller()
+    if astryx != null:
+        astryx.sync_state()
+    elif shell_route == "detail" and String(selected_game.get("path", "")) == game_path:
+        _show_detail(selected_game)
     vndb_cover_busy = false
     _process_next_vndb_cover()
 
@@ -20793,6 +20803,7 @@ func _sync_game_virtual_controls() -> void:
         return
     _apply_game_virtual_control_preferences()
     var has_modifier := game_running and XSystemTools.supports(active_runtime_kind)
+    game_virtual_controls.set_exit_game_label(_t("dialog.exit_game_title"))
     game_virtual_controls.set_modifier_available(has_modifier, XSystemTools.text(self, "修改器", "Modifier"))
     game_virtual_controls.set_enabled(
         _should_enable_game_virtual_controls(
